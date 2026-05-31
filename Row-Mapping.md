@@ -272,3 +272,5 @@ scan per field per row).
 For scalar values (a single `COUNT(*)`, `MAX`, etc.), use
 [`fetch_scalar`](https://docs.rs/hyperdb-api/latest/hyperdb_api/struct.Connection.html#method.fetch_scalar)
 instead — it skips the struct entirely.
+
+Also with forms 3, 4 and future 5, if a new column is added anywhere in the table, the code will still work without an issue. 
