@@ -1,8 +1,13 @@
-# Row Mapping: Four Forms
+# Row Mapping: Five Forms
 
-When querying Hyper, there are four ways to map result rows into Rust values —
-from fully manual to fully automatic. Each form is a strict superset of the one
-before it: start with the simplest that fits your situation.
+When querying Hyper, there are five ways to map result rows into Rust values —
+from fully manual to fully automatic. Forms 1–4 trade manual control for
+convenience; Form 5 (new in v0.4.0) combines the automatic struct mapping of
+Form 4 with the constant-memory streaming of Form 1. Start with the simplest
+that fits your situation.
+
+> All five forms are demonstrated end-to-end in one runnable example:
+> `cargo run -p hyperdb-api --example row_mapping_forms`.
 
 The examples all use the same schema:
 
@@ -224,38 +229,86 @@ Form 4 for everything else.
 
 ---
 
-## Form 5 — Streaming `FromRow` mapping (planned)
+## Form 5 — Streaming `FromRow` mapping
 
-> **Not yet available.** Tracked in [issue #91](https://github.com/tableau/hyper-api-rust/issues/91).
+Forms 1–4 leave a gap: Form 4 (`fetch_all_as`) gives you automatic struct
+mapping but calls `fetch_all` first — collecting **all rows** into a `Vec<Row>`
+before any mapping happens, so memory is O(total rows). Form 1 streams with
+constant memory but is positional and untyped.
 
-Forms 1–4 leave a gap: there is currently no way to combine streaming
-(constant memory, O(chunk\_size)) with automatic struct mapping via `FromRow`
-or `#[derive(FromRow)]`. `fetch_all_as` is the only public API that wires
-`FromRow`, but it calls `fetch_all` first — collecting **all rows** into a
-`Vec<Row>` before any mapping happens.
-
-When [#91](https://github.com/tableau/hyper-api-rust/issues/91) is implemented,
-`Connection` (and `AsyncConnection`) will gain a `stream_as` method:
+`Connection::stream_as::<T>()` closes the gap: it returns a **lazy iterator**
+that maps each row to `T` via `FromRow` (hand-written or `#[derive(FromRow)]`,
+exactly as in Forms 3 and 4) while holding only one transport chunk in memory at
+a time. The column-name → index lookup is built once from the first chunk's
+schema and reused for every row, so per-row mapping stays O(1) in the column
+count. Rows arrive one transport chunk at a time (up to ~64K rows per chunk),
+and only the current chunk is held — so peak memory is bounded by the chunk
+size, not by how many rows the query returns.
 
 ```rust
-// Planned API — not yet available
-let iter = conn.stream_as::<Product>(
-    "SELECT id, name, price, in_stock FROM products ORDER BY id",
-)?;
-for result in iter {
-    let p: Product = result?;
-    println!("{:>2}  {:<10}  ${:.2}  in_stock={}", p.id, p.name, p.price, p.in_stock);
+use hyperdb_api::{Connection, CreateMode, FromRow, HyperProcess, Result};
+
+fn main() -> Result<()> {
+    let hyper = HyperProcess::new(None, None)?;
+    let conn = Connection::new(&hyper, "products.hyper", CreateMode::DoNotCreate)?;
+
+    // Product derives FromRow (see Form 4); fields match the column names.
+    for row_result in conn.stream_as::<Product>(
+        "SELECT id, name, price, in_stock FROM products ORDER BY id",
+    )? {
+        let p: Product = row_result?;
+        println!("{:>2}  {:<10}  ${:.2}  in_stock={}", p.id, p.name, p.price, p.in_stock);
+    }
+    Ok(())
 }
 ```
 
-The implementation will build the column-name → index map once from the first
-chunk's schema and reuse it for every row, keeping memory at O(chunk\_size)
-regardless of how many rows the query returns. The async equivalent will return
-`impl Stream<Item = Result<T>>`.
+### Error handling
 
-Until then, the workaround for streaming millions of rows is Form 1 (positional
-`row.get(N)`) or Form 2 (`row.get_by_name("col")` — name-safe but a linear
-scan per field per row).
+`stream_as` reports errors in two places, and robust code handles both:
+
+- The outer `Result` (the `?` after `stream_as(...)`) carries failures detected
+  while *opening* the stream. On the gRPC transport that includes SQL parse and
+  server errors; on the default TCP transport the query streams lazily, so a SQL
+  error such as a missing table is usually reported as the **first iterator
+  item** instead.
+- Each item is itself a `Result<T>` — `Err` for a per-row mapping failure
+  (missing column, type mismatch, NULL in a non-`Option` field) or for a
+  server/transport error hit while fetching a later chunk.
+
+Don't assume a successfully-returned iterator means the query succeeded; always
+handle the per-item `Result` too (the `let p = row_result?;` above does this).
+
+### Async
+
+`AsyncConnection::stream_as::<T>()` is the async equivalent, returning
+`impl Stream<Item = Result<T>>`. The stream is lazy — nothing executes until
+first polled — so a submission failure surfaces as the first `Err` item. Driving
+the stream needs the `StreamExt` / `TryStreamExt` traits from the
+[`futures`](https://crates.io/crates/futures) crate (add `futures = "0.3"` to
+your `Cargo.toml`; `hyperdb-api` itself only pulls in `futures-core` for the
+`Stream` type). Pin the stream before polling:
+
+```rust
+use futures::StreamExt;
+
+async fn print_products(conn: &hyperdb_api::AsyncConnection) -> hyperdb_api::Result<()> {
+    let stream = conn.stream_as::<Product>(
+        "SELECT id, name, price, in_stock FROM products ORDER BY id",
+    );
+    tokio::pin!(stream);
+    while let Some(row_result) = stream.next().await {
+        let p: Product = row_result?;
+        println!("{}: {}", p.id, p.name);
+    }
+    Ok(())
+}
+```
+
+**Trade-offs:** constant memory regardless of result-set size, with the same
+ergonomic struct mapping as Form 4 — the form to reach for on large or unbounded
+result sets. For small results, `fetch_all_as` (Form 4) is just as good and
+slightly simpler.
 
 ---
 
@@ -267,7 +320,7 @@ scan per field per row).
 | Ad-hoc access, no struct needed | Form 2 (`fetch_all` + `get_by_name`) |
 | Named struct, custom mapping logic | Form 3 (`impl FromRow` manually) |
 | Named struct, fields match columns | Form 4 (`#[derive(FromRow)]`) |
-| Streaming + named struct (constant memory) | Form 5 — [planned in #91](https://github.com/tableau/hyper-api-rust/issues/91) |
+| Streaming + named struct (constant memory) | Form 5 (`stream_as`) |
 
 For scalar values (a single `COUNT(*)`, `MAX`, etc.), use
 [`fetch_scalar`](https://docs.rs/hyperdb-api/latest/hyperdb_api/struct.Connection.html#method.fetch_scalar)
