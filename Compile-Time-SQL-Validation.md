@@ -2,6 +2,8 @@
 
 *New in v0.4.0. Entirely opt-in.*
 
+### Please note, this is experimental. If you enable this, you might find in the VC/VS editor that after you fix a SQL query/statement, the squiggly line error sticks in certain cases even after it's fixed. This appears to be caused by some caching done by the editor but if you compile after fixing the SQL, compile will work fine. I will fix this when I get some time.
+
 The `hyperdb-api-derive` crate can validate your SQL **at build time** — typos,
 unknown columns, and struct/SQL mismatches become `cargo build` errors (with red
 squigglies in VS Code) instead of runtime failures you only discover when the
